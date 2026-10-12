@@ -93,6 +93,11 @@ app.get('/scrape-investorgain', async (req, res) => {
                     return {
                         ipo_name: rawName,
                         listing_raw: cells[0].innerText.trim(),
+                        // FAST LISTING-PRICE PATH: per-IPO detail page gets the
+                        // listing price hours before this table does (e.g.
+                        // R.K.Fashion 2026-10-12). Saved to ipos_main.detail_url
+                        // and polled by the fetch-listing-price edge function.
+                        detail_url: nameAnchor ? nameAnchor.href : null,
                         type: type,
                         status_code: status,
                         gmp_raw: cells[1].innerText.trim(),
@@ -253,6 +258,14 @@ app.get('/scrape-groww', async (req, res) => {
                     const seen = new Set();
 
                     // Strategy 1: Try table-based layout (table tbody tr)
+                    // BUGFIX: Groww renders IPO rows as DIV cards, not always <table>.
+                    // Old code pushed {ipo_name: name, registrar_link: null} for every
+                    // table row even when no registrar link was in that row, and the
+                    // `if (results.length === 0)` guard then SKIPPED the working
+                    // Strategy 2 entirely -> /scrape-groww returned rows with null
+                    // links, which the edge function wrote over good DB values.
+                    // Now: only keep rows that actually contain a registrar link;
+                    // otherwise fall through to Strategy 2.
                     const tableRows = document.querySelectorAll('table tbody tr');
                     if (tableRows.length > 0) {
                         tableRows.forEach(tr => {
@@ -268,14 +281,16 @@ app.get('/scrape-groww', async (req, res) => {
                                     regLink = a.href;
                                 }
                             });
-                            if (name && !seen.has(name)) {
+                            if (name && regLink && !seen.has(name)) {
                                 seen.add(name);
                                 results.push({ ipo_name: name, registrar_link: regLink });
                             }
                         });
                     }
 
-                    // Strategy 2: If no table rows, find all registrar links and extract parent context
+                    // Strategy 2: find all registrar links and extract parent context
+                    // Runs whenever Strategy 1 produced nothing useful (not only when
+                    // there are zero <table> rows).
                     if (results.length === 0) {
                         const allLinks = document.querySelectorAll('a[href]');
                         allLinks.forEach(a => {
