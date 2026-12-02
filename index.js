@@ -73,9 +73,14 @@ app.get('/scrape-investorgain', async (req, res) => {
 
         // The table body can include header or loading rows alongside the IPOs.
         const dataRows = '#reportTable > tbody > tr:has(> td:nth-child(11))';
-        await page.waitForSelector(dataRows, { timeout: 30000 });
+        await page.waitForFunction(
+            selector => Boolean(document.querySelector(selector)),
+            { timeout: 30000 },
+            dataRows
+        );
 
-        const items = await page.$$eval(dataRows, rows => rows.flatMap(row => {
+        // Read the rows in the page context so Puppeteer does not adopt DOM handles.
+        const items = await page.evaluate(selector => Array.from(document.querySelectorAll(selector)).flatMap(row => {
             const cells = row.cells;
             const nameAnchor = cells[0].querySelector('a');
             const name = (nameAnchor?.innerText || cells[0].innerText).trim();
@@ -103,7 +108,7 @@ app.get('/scrape-investorgain', async (req, res) => {
                 allotment_date: cells[9].innerText.trim(),
                 listing_date: cells[10].innerText.trim(),
             }];
-        }));
+        }), dataRows);
         if (items.length === 0) {
             throw new Error('InvestorGain report contained no readable IPO rows');
         }
