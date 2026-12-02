@@ -5,6 +5,7 @@ const cors = require('cors');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const INVESTORGAIN_REPORT_URL = 'https://www.investorgain.com/report/ipo-gmp-live/331/';
 
 app.use(cors());
 app.use(express.json());
@@ -61,77 +62,61 @@ app.get('/scrape-investorgain', async (req, res) => {
         // Stealth: Set UA
         await page.setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
 
-        const scrapeInvestorgainUrl = async (url) => {
-            console.log(`Navigating to ${url}...`);
-            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-            
-            // Wait for new table selector (#reportTable) AND ensure it has actual data rows (not just a loading row)
-            await page.waitForFunction(() => {
-                const rows = document.querySelectorAll('#reportTable tbody tr');
-                if (rows.length === 0) return false;
-                // Ensure at least one row has more than 10 cells (actual data)
-                const firstRowCells = rows[0].querySelectorAll('td');
-                return firstRowCells.length >= 11;
-            }, { timeout: 30000 });
+        console.log(`Navigating to ${INVESTORGAIN_REPORT_URL}...`);
+        const response = await page.goto(INVESTORGAIN_REPORT_URL, {
+            waitUntil: 'domcontentloaded',
+            timeout: 60000
+        });
+        if (!response?.ok()) {
+            throw new Error(`InvestorGain report returned HTTP ${response?.status() ?? 'unknown'}`);
+        }
 
-            return await page.evaluate(() => {
-                const rows = Array.from(document.querySelectorAll('#reportTable tbody tr'));
-                return rows.map(tr => {
-                    const cells = tr.querySelectorAll('td');
-                    if (cells.length < 11) return null;
+        // The table body can include header or loading rows alongside the IPOs.
+        const dataRows = '#reportTable > tbody > tr:has(> td:nth-child(11))';
+        await page.waitForSelector(dataRows, { timeout: 30000 });
 
-                    const nameAnchor = cells[0].querySelector('a');
-                    let rawName = nameAnchor ? nameAnchor.innerText.trim() : cells[0].innerText.trim();
-                    const statusSpan = cells[0].querySelector('span');
-                    const status = statusSpan ? statusSpan.innerText.trim() : '';
+        const items = await page.$$eval(dataRows, rows => rows.flatMap(row => {
+            const cells = row.cells;
+            const nameAnchor = cells[0].querySelector('a');
+            const name = (nameAnchor?.innerText || cells[0].innerText).trim();
+            if (!name) return [];
 
-                    let type = "Mainboard";
-                    if (rawName.includes('SME')) {
-                        type = "SME";
-                    }
+            const labels = Array.from(cells[0].querySelectorAll('span'), span => span.innerText.trim());
+            const market = labels.find(label => /^(?:IPO|(?:(?:NSE|BSE)\s+)?SME)$/i.test(label));
+            const statusLabel = labels.find(label => /^[UOCL]$/i.test(label) || /^L@/i.test(label)) || '';
 
-                    return {
-                        ipo_name: rawName,
-                        listing_raw: cells[0].innerText.trim(),
-                        // FAST LISTING-PRICE PATH: per-IPO detail page gets the
-                        // listing price hours before this table does (e.g.
-                        // R.K.Fashion 2026-10-12). Saved to ipos_main.detail_url
-                        // and polled by the fetch-listing-price edge function.
-                        detail_url: nameAnchor ? nameAnchor.href : null,
-                        type: type,
-                        status_code: status,
-                        gmp_raw: cells[1].innerText.trim(),
-                        rating: cells[2].innerText.trim(),
-                        subscription: cells[3].innerText.trim(),
-                        price_raw: cells[4].innerText.trim(),
-                        issue_size: cells[5].innerText.trim(),
-                        lot_size: cells[6].innerText.trim(),
-                        open_date: cells[7].innerText.trim(),
-                        close_date: cells[8].innerText.trim(),
-                        allotment_date: cells[9].innerText.trim(),
-                        listing_date: cells[10].innerText.trim(),
-                    };
-                }).filter(item => item !== null);
-            });
-        };
+            return [{
+                ipo_name: name,
+                listing_raw: cells[0].innerText.trim(),
+                // The listing-day sync also polls the per-IPO detail page.
+                detail_url: nameAnchor?.href || null,
+                type: /\bSME\b/i.test(market || name) ? 'SME' : 'Mainboard',
+                status_code: statusLabel.charAt(0).toUpperCase(),
+                gmp_raw: cells[1].innerText.trim(),
+                rating: cells[2].innerText.trim(),
+                subscription: cells[3].innerText.trim(),
+                price_raw: cells[4].innerText.trim(),
+                issue_size: cells[5].innerText.trim(),
+                lot_size: cells[6].innerText.trim(),
+                open_date: cells[7].innerText.trim(),
+                close_date: cells[8].innerText.trim(),
+                allotment_date: cells[9].innerText.trim(),
+                listing_date: cells[10].innerText.trim(),
+            }];
+        }));
+        if (items.length === 0) {
+            throw new Error('InvestorGain report contained no readable IPO rows');
+        }
 
-        // 1. Scrape "All" View (Upcoming/Open/Closed)
-        const allTabItems = await scrapeInvestorgainUrl('https://www.investorgain.com/report/live-ipo-gmp/331/');
-
-        // 2. Scrape "Listed" View (Recently Listed)
-        const listedTabItems = await scrapeInvestorgainUrl('https://www.investorgain.com/report/ipo-gmp-live/331/listed/');
-
-        // 3. Merge & Deduplicate by Name
-        const combined = [...allTabItems, ...listedTabItems];
-        const uniqueData = Array.from(new Map(combined.map(item => [item.ipo_name, item])).values());
-
-        console.log(`Scrape Complete: All=${allTabItems.length}, Listed=${listedTabItems.length}, Unique=${uniqueData.length}`);
+        const uniqueData = Array.from(new Map(items.map(item => [item.ipo_name, item])).values());
+        const listedCount = uniqueData.filter(item => item.status_code === 'L').length;
+        console.log(`Scrape Complete: All=${items.length}, Listed=${listedCount}, Unique=${uniqueData.length}`);
         res.json({
             success: true,
             count: uniqueData.length,
             diagnostics: {
-                all_count: allTabItems.length,
-                listed_count: listedTabItems.length
+                all_count: items.length,
+                listed_count: listedCount
             },
             data: uniqueData
         });
@@ -150,7 +135,7 @@ app.get('/debug-investorgain', async (req, res) => {
         browser = await getBrowser();
         const page = await browser.newPage();
         await page.setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-        await page.goto('https://www.investorgain.com/report/live-ipo-gmp/331/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await page.goto(INVESTORGAIN_REPORT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
         await page.waitForSelector('#reportTable tbody tr', { timeout: 30000 });
         
         const debugData = await page.evaluate(() => {
