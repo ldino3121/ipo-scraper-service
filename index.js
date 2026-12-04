@@ -31,105 +31,203 @@ async function getBrowser() {
     });
 }
 
-// 1. Scrape Investorgain
-app.get('/scrape-investorgain', async (req, res) => {
-    console.log("Starting Investorgain Scrape...");
-    let browser = null;
+const INVESTORGAIN_API_URL = 'https://webnodejs.investorgain.com/cloud/v2/report/data-read/331';
+const INVESTORGAIN_DATA_ROWS = '#reportTable > tbody > tr:has(> td:nth-child(11))';
+const INVESTORGAIN_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const INVESTORGAIN_FIELDS = {
+    gmp_raw: 'GMP',
+    rating: '&#128293;Rating',
+    subscription: 'Sub',
+    price_raw: 'Price (₹)',
+    issue_size: 'IPO Size',
+    lot_size: 'Lot',
+    open_date: 'Open',
+    close_date: 'Close',
+    allotment_date: 'BoA Dt',
+    listing_date: 'Listing',
+};
+
+function investorGainText(value) {
+    const entities = { amp: '&', apos: "'", gt: '>', lt: '<', nbsp: ' ', quot: '"' };
+    return String(value ?? '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&(#(?:x[\da-f]+|\d+)|[a-z]+);/gi, (entity, encoded) => {
+            const key = encoded.toLowerCase();
+            if (key[0] !== '#') return entities[key] ?? entity;
+            const hex = key[1] === 'x';
+            const point = parseInt(key.slice(hex ? 2 : 1), hex ? 16 : 10);
+            return point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+        })
+        .trim();
+}
+
+function mapInvestorGainReport(report, now) {
+    const rows = report?.reportTableData;
+    const fields = Object.values(INVESTORGAIN_FIELDS);
+    const asOf = String(report?.currentTime ?? '');
+    const reportAge = now.getTime() - Date.parse(asOf.replace(' ', 'T') + '+05:30');
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(asOf)
+        || !Number.isFinite(reportAge) || reportAge < -300000 || reportAge > 7200000) {
+        throw new Error('InvestorGain JSON report timestamp is missing or out of range');
+    }
+    const expectedRows = Math.min(Number(report.totalRecords), Number(report.fldpage_size));
+    if (!Array.isArray(rows) || !rows.length || rows.length !== expectedRows) {
+        throw new Error('InvestorGain JSON report is empty or incomplete');
+    }
+
+    const ids = new Set();
+    return rows.map(row => {
+        const id = String(row?.['~id'] ?? '');
+        const detailPath = String(row?.['~urlrewrite_folder_name'] ?? '');
+        const status = String(row?.['~ipo_status1'] ?? '').charAt(0).toUpperCase();
+        const category = String(row?.['~IPO_Category'] ?? '').toUpperCase();
+        const anchor = String(row?.Name ?? '').match(/<a\b[^>]*>([\s\S]*?)<\/a>/i);
+        const name = investorGainText(anchor?.[1]) || investorGainText(row?.['~ipo_name']);
+        if (!/^\d+$/.test(id) || ids.has(id) || !/^\/gmp\/[^/?#]+\/\d+\/$/.test(detailPath)
+            || !detailPath.endsWith('/' + id + '/') || !name || !/^[UOCL]$/.test(status)
+            || !/^(IPO|SME)$/.test(category) || fields.some(field => !Object.hasOwn(row, field))) {
+            throw new Error('InvestorGain JSON report has an invalid or unrecognized IPO row');
+        }
+        ids.add(id);
+        const item = {
+            ipo_name: name,
+            listing_raw: investorGainText(String(row.Name ?? '').replace(/(<\/span>)\s*(<span\b)/gi, '$1 $2')),
+            detail_url: new URL(detailPath, INVESTORGAIN_REPORT_URL).href,
+            type: category === 'SME' ? 'SME' : 'Mainboard',
+            status_code: status,
+        };
+        for (const [key, field] of Object.entries(INVESTORGAIN_FIELDS)) {
+            item[key] = investorGainText(row[field]);
+        }
+        return item;
+    });
+}
+
+async function scrapeInvestorGainJson() {
+    const now = new Date();
+    const dateParts = new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata', year: 'numeric', month: 'numeric',
+    }).formatToParts(now);
+    const year = Number(dateParts.find(part => part.type === 'year').value);
+    const month = Number(dateParts.find(part => part.type === 'month').value);
+    const fiscalStart = month >= 4 ? year : year - 1;
+    const fiscalYear = fiscalStart + '-' + String(fiscalStart + 1).slice(-2);
+    const url = [INVESTORGAIN_API_URL, '1', month, year, fiscalYear, '0', 'all?search='].join('/');
+    const response = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error('InvestorGain JSON returned HTTP ' + response.status);
+    return mapInvestorGainReport(await response.json(), new Date());
+}
+
+function readInvestorGainTable(selector) {
+    const rows = Array.from(document.querySelectorAll(selector));
+    if (!rows.length) return false;
+
+    const tableText = cell => cell.innerText?.trim() || cell.textContent?.trim() || '';
+    const items = rows.map(row => {
+        const cells = row.cells;
+        const anchor = cells[0].querySelector('a[href]');
+        const name = anchor && tableText(anchor);
+        const detailUrl = anchor?.href;
+        const labels = Array.from(cells[0].querySelectorAll('span'), tableText);
+        const market = labels.find(label => /^(?:IPO|(?:(?:NSE|BSE)\s+)?SME)$/i.test(label));
+        const status = labels.find(label => /^[UOCL]$/i.test(label) || /^L@/i.test(label));
+        if (!name || !/^https:\/\/www\.investorgain\.com\/gmp\/[^/?#]+\/\d+\/$/.test(detailUrl ?? '')
+            || !market || !status) return null;
+
+        return {
+            ipo_name: name,
+            listing_raw: tableText(cells[0]),
+            detail_url: detailUrl,
+            type: /\bSME\b/i.test(market) ? 'SME' : 'Mainboard',
+            status_code: status.charAt(0).toUpperCase(),
+            gmp_raw: tableText(cells[1]),
+            rating: tableText(cells[2]),
+            subscription: tableText(cells[3]),
+            price_raw: tableText(cells[4]),
+            issue_size: tableText(cells[5]),
+            lot_size: tableText(cells[6]),
+            open_date: tableText(cells[7]),
+            close_date: tableText(cells[8]),
+            allotment_date: tableText(cells[9]),
+            listing_date: tableText(cells[10]),
+        };
+    });
+    return items.every(Boolean) ? items : false;
+}
+
+async function scrapeInvestorGainBrowser() {
+    const browser = await getBrowser();
     try {
-        browser = await getBrowser();
         const page = await browser.newPage();
-
-        // OPTIMIZATION: Block heavy resources (Relaxed)
         await page.setRequestInterception(true);
-        page.on('request', (req) => {
-            const type = req.resourceType();
-            const url = req.url().toLowerCase();
-
-            // Block Resource Types (ALLOWED SCRIPTS)
-            if (['image', 'stylesheet', 'font', 'media'].includes(type) ||
-                // Block Ad Domains
-                url.includes('googleads') ||
-                url.includes('doubleclick') ||
-                url.includes('analytics') ||
-                url.includes('facebook') ||
-                url.includes('twitter')) {
-                req.abort();
-            } else {
-                req.continue();
+        page.on('request', request => {
+            const resourceType = request.resourceType();
+            const url = request.url().toLowerCase();
+            if (['image', 'stylesheet', 'font', 'media'].includes(resourceType)
+                || /googleads|doubleclick|analytics|facebook|twitter/.test(url)) {
+                return request.abort();
             }
+            return request.continue();
         });
-
-        // Stealth: Set UA
-        await page.setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-
-        console.log(`Navigating to ${INVESTORGAIN_REPORT_URL}...`);
+        await page.setUserAgent(INVESTORGAIN_USER_AGENT);
         const response = await page.goto(INVESTORGAIN_REPORT_URL, {
             waitUntil: 'domcontentloaded',
-            timeout: 60000
+            timeout: 22000,
         });
         if (!response?.ok()) {
-            throw new Error(`InvestorGain report returned HTTP ${response?.status() ?? 'unknown'}`);
+            throw new Error('InvestorGain report returned HTTP ' + (response?.status() ?? 'unknown'));
         }
 
-        // The table body can include header or loading rows alongside the IPOs.
-        const dataRows = '#reportTable > tbody > tr:has(> td:nth-child(11))';
-        await page.waitForFunction(
-            selector => Boolean(document.querySelector(selector)),
-            { timeout: 30000 },
-            dataRows
-        );
-
-        // Read the rows in the page context so Puppeteer does not adopt DOM handles.
-        const items = await page.evaluate(selector => Array.from(document.querySelectorAll(selector)).flatMap(row => {
-            const cells = row.cells;
-            const nameAnchor = cells[0].querySelector('a');
-            const name = (nameAnchor?.innerText || cells[0].innerText).trim();
-            if (!name) return [];
-
-            const labels = Array.from(cells[0].querySelectorAll('span'), span => span.innerText.trim());
-            const market = labels.find(label => /^(?:IPO|(?:(?:NSE|BSE)\s+)?SME)$/i.test(label));
-            const statusLabel = labels.find(label => /^[UOCL]$/i.test(label) || /^L@/i.test(label)) || '';
-
-            return [{
-                ipo_name: name,
-                listing_raw: cells[0].innerText.trim(),
-                // The listing-day sync also polls the per-IPO detail page.
-                detail_url: nameAnchor?.href || null,
-                type: /\bSME\b/i.test(market || name) ? 'SME' : 'Mainboard',
-                status_code: statusLabel.charAt(0).toUpperCase(),
-                gmp_raw: cells[1].innerText.trim(),
-                rating: cells[2].innerText.trim(),
-                subscription: cells[3].innerText.trim(),
-                price_raw: cells[4].innerText.trim(),
-                issue_size: cells[5].innerText.trim(),
-                lot_size: cells[6].innerText.trim(),
-                open_date: cells[7].innerText.trim(),
-                close_date: cells[8].innerText.trim(),
-                allotment_date: cells[9].innerText.trim(),
-                listing_date: cells[10].innerText.trim(),
-            }];
-        }), dataRows);
-        if (items.length === 0) {
-            throw new Error('InvestorGain report contained no readable IPO rows');
+        try {
+            const rows = await page.waitForFunction(readInvestorGainTable, { timeout: 18000 }, INVESTORGAIN_DATA_ROWS);
+            return await rows.jsonValue();
+        } catch (error) {
+            const counts = await page.evaluate(selector => {
+                const rows = Array.from(document.querySelectorAll(selector));
+                return {
+                    matching: rows.length,
+                    named: rows.filter(row => {
+                        const anchor = row.cells[0].querySelector('a[href]');
+                        return anchor?.innerText?.trim() || anchor?.textContent?.trim();
+                    }).length,
+                };
+            }, INVESTORGAIN_DATA_ROWS).catch(() => null);
+            console.warn('InvestorGain browser extraction failed:', counts, error.message);
+            throw error;
         }
+    } finally {
+        await browser.close();
+    }
+}
 
+// 1. Scrape InvestorGain
+app.get('/scrape-investorgain', async (req, res) => {
+    let source = 'json';
+    try {
+        let items;
+        try {
+            items = await scrapeInvestorGainJson();
+        } catch (error) {
+            console.warn('InvestorGain JSON unavailable; using browser:', error.message);
+            source = 'browser';
+            items = await scrapeInvestorGainBrowser();
+        }
         const uniqueData = Array.from(new Map(items.map(item => [item.ipo_name, item])).values());
         const listedCount = uniqueData.filter(item => item.status_code === 'L').length;
-        console.log(`Scrape Complete: All=${items.length}, Listed=${listedCount}, Unique=${uniqueData.length}`);
+        console.log('InvestorGain scrape complete: source=%s rows=%s listed=%s', source, uniqueData.length, listedCount);
         res.json({
             success: true,
             count: uniqueData.length,
-            diagnostics: {
-                all_count: items.length,
-                listed_count: listedCount
-            },
-            data: uniqueData
+            diagnostics: { source, all_count: items.length, listed_count: listedCount },
+            data: uniqueData,
         });
     } catch (error) {
-        console.error("Investorgain Error:", error);
+        console.error('InvestorGain scrape failed:', error.message);
         res.status(500).json({ success: false, error: error.message });
-    } finally {
-        if (browser) await browser.close();
     }
 });
 
