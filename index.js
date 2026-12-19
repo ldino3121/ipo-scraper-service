@@ -32,7 +32,7 @@ async function getBrowser() {
 }
 
 const INVESTORGAIN_API_URL = 'https://webnodejs.investorgain.com/cloud/v2/report/data-read/331';
-const INVESTORGAIN_DATA_ROWS = '#reportTable > tbody > tr:has(> td:nth-child(11))';
+const INVESTORGAIN_DATA_ROWS = '#reportTable > tbody > tr:has(> td[data-label="Name"])';
 const INVESTORGAIN_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const INVESTORGAIN_FIELDS = {
     gmp_raw: 'GMP',
@@ -64,7 +64,7 @@ function investorGainText(value) {
 
 function mapInvestorGainReport(report, now) {
     const rows = report?.reportTableData;
-    const fields = Object.values(INVESTORGAIN_FIELDS);
+    const requiredFields = Object.values(INVESTORGAIN_FIELDS).filter(field => field !== 'GMP');
     const asOf = String(report?.currentTime ?? '');
     const reportAge = now.getTime() - Date.parse(asOf.replace(' ', 'T') + '+05:30');
     if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(asOf)
@@ -86,7 +86,7 @@ function mapInvestorGainReport(report, now) {
         const name = investorGainText(anchor?.[1]) || investorGainText(row?.['~ipo_name']);
         if (!/^\d+$/.test(id) || ids.has(id) || !/^\/gmp\/[^/?#]+\/\d+\/$/.test(detailPath)
             || !detailPath.endsWith('/' + id + '/') || !name || !/^[UOCL]$/.test(status)
-            || !/^(IPO|SME)$/.test(category) || fields.some(field => !Object.hasOwn(row, field))) {
+            || !/^(IPO|SME)$/.test(category) || requiredFields.some(field => !Object.hasOwn(row, field))) {
             throw new Error('InvestorGain JSON report has an invalid or unrecognized IPO row');
         }
         ids.add(id);
@@ -98,7 +98,7 @@ function mapInvestorGainReport(report, now) {
             status_code: status,
         };
         for (const [key, field] of Object.entries(INVESTORGAIN_FIELDS)) {
-            item[key] = investorGainText(row[field]);
+            item[key] = Object.hasOwn(row, field) ? investorGainText(row[field]) : null;
         }
         return item;
     });
@@ -122,39 +122,42 @@ async function scrapeInvestorGainJson() {
     return mapInvestorGainReport(await response.json(), new Date());
 }
 
-function readInvestorGainTable(selector) {
+function readInvestorGainTable(selector, fields) {
     const rows = Array.from(document.querySelectorAll(selector));
     if (!rows.length) return false;
 
     const tableText = cell => cell.innerText?.trim() || cell.textContent?.trim() || '';
     const items = rows.map(row => {
-        const cells = row.cells;
-        const anchor = cells[0].querySelector('a[href]');
+        const cells = new Map();
+        for (const cell of row.cells) {
+            const label = cell.getAttribute('data-label')?.trim();
+            if (!label) continue;
+            if (cells.has(label)) return null;
+            cells.set(label, cell);
+        }
+        if (Object.values(fields).some(label => label !== 'GMP' && !cells.has(label))) return null;
+
+        const nameCell = cells.get('Name');
+        const anchor = nameCell.querySelector('a[href]');
         const name = anchor && tableText(anchor);
         const detailUrl = anchor?.href;
-        const labels = Array.from(cells[0].querySelectorAll('span'), tableText);
+        const labels = Array.from(nameCell.querySelectorAll('span'), tableText);
         const market = labels.find(label => /^(?:IPO|(?:(?:NSE|BSE)\s+)?SME)$/i.test(label));
         const status = labels.find(label => /^[UOCL]$/i.test(label) || /^L@/i.test(label));
         if (!name || !/^https:\/\/www\.investorgain\.com\/gmp\/[^/?#]+\/\d+\/$/.test(detailUrl ?? '')
             || !market || !status) return null;
 
-        return {
+        const item = {
             ipo_name: name,
-            listing_raw: tableText(cells[0]),
+            listing_raw: tableText(nameCell),
             detail_url: detailUrl,
             type: /\bSME\b/i.test(market) ? 'SME' : 'Mainboard',
             status_code: status.charAt(0).toUpperCase(),
-            gmp_raw: tableText(cells[1]),
-            rating: tableText(cells[2]),
-            subscription: tableText(cells[3]),
-            price_raw: tableText(cells[4]),
-            issue_size: tableText(cells[5]),
-            lot_size: tableText(cells[6]),
-            open_date: tableText(cells[7]),
-            close_date: tableText(cells[8]),
-            allotment_date: tableText(cells[9]),
-            listing_date: tableText(cells[10]),
         };
+        for (const [key, label] of Object.entries(fields)) {
+            item[key] = cells.has(label) ? tableText(cells.get(label)) : null;
+        }
+        return item;
     });
     return items.every(Boolean) ? items : false;
 }
@@ -183,7 +186,7 @@ async function scrapeInvestorGainBrowser() {
         }
 
         try {
-            const rows = await page.waitForFunction(readInvestorGainTable, { timeout: 18000 }, INVESTORGAIN_DATA_ROWS);
+            const rows = await page.waitForFunction(readInvestorGainTable, { timeout: 18000 }, INVESTORGAIN_DATA_ROWS, INVESTORGAIN_FIELDS);
             return await rows.jsonValue();
         } catch (error) {
             const counts = await page.evaluate(selector => {
@@ -191,7 +194,7 @@ async function scrapeInvestorGainBrowser() {
                 return {
                     matching: rows.length,
                     named: rows.filter(row => {
-                        const anchor = row.cells[0].querySelector('a[href]');
+                        const anchor = row.querySelector('td[data-label="Name"] a[href]');
                         return anchor?.innerText?.trim() || anchor?.textContent?.trim();
                     }).length,
                 };
